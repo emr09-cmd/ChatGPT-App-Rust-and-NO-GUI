@@ -55,10 +55,6 @@ fn current_value() -> Option<String> {
     }
 }
 
-pub fn is_enabled() -> bool {
-    current_value().is_some()
-}
-
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     let key = wide(RUN_KEY);
     let name = wide(VALUE_NAME);

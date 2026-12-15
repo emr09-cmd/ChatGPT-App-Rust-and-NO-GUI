@@ -1,25 +1,33 @@
 [package]
 name = "chatgpt-hotkey"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Show and hide a dedicated ChatGPT window with a global Windows keyboard shortcut"
+description = "Faceless Windows tool: press Ctrl five times, drag over part of the screen, and ChatGPT's answer to it is copied to the clipboard"
 license = "MIT"
 build = "build.rs"
 
 [dependencies]
+png = "0.18"
+serde_json = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
-    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(e2e)"] }
 
 [build-dependencies]
 embed-resource = "3"

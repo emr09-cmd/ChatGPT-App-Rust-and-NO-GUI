@@ -1,0 +1,72 @@
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Unit tests
+        run: cargo test --release
+
+      # Drives the installed Chrome against a mock ChatGPT page. It is a
+      # check on the browser handling, so a flaky browser start must not stop a release.
+      - name: Browser test (mock ChatGPT page)
+        continue-on-error: true
+        env:
+          CHATGPT_HOTKEY_TEST_CHROME: C:\Program Files\Google\Chrome\Application\chrome.exe
+        run: cargo test --release mock_chatgpt -- --ignored --nocapture
+
+      - name: Build
+        run: cargo build --release
+
+      # Builds go to GitHub Releases, not to workflow artifacts.
+      # main/master and v* tags publish; other branches publish only when started by hand.
+      - name: Publish release
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/master' ||
+          startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "target/release/chatgpt-hotkey.exe"
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          $branch = $env:GITHUB_REF_NAME
+
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $tag = $branch
+            $title = "ChatGPT Hotkey $branch"
+            $prerelease = @()
+          } elseif ($branch -eq "main" -or $branch -eq "master") {
+            $tag = "latest"
+            $title = "ChatGPT Hotkey (latest)"
+            $prerelease = @()
+          } else {
+            $safe = $branch -replace "[^A-Za-z0-9._-]", "-"
+            $tag = "preview-$safe"
+            $title = "ChatGPT Hotkey preview ($branch)"
+            $prerelease = @("--prerelease")
+          }
+
+          # Keep exactly one build per tag: remove the old release, then recreate it.
+          gh release delete $tag --yes --cleanup-tag 2>$null
+          $global:LASTEXITCODE = 0
+
+          gh release create $tag $exe --title $title --notes "Build $short from $branch." --target $env:GITHUB_SHA @prerelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

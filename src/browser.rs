@@ -1,4 +1,4 @@
-//! Launching the dedicated browser app window and finding it afterwards.
+//! Launching the hidden browser window and finding it afterwards.
 
 use std::{
     env, fs, io,
@@ -20,10 +20,13 @@ use crate::config::{BrowserChoice, Settings};
 
 /// Every Chromium-based browser uses this class for its top-level windows.
 const CHROMIUM_WINDOW_CLASS: &str = "Chrome_WidgetWin_1";
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for the exact process we started before accepting a
 /// window from another process of the same browser (launcher hand-off).
 const EXE_MATCH_AFTER: Duration = Duration::from_millis(2500);
+/// Where the hidden window lives. Not -32000: Windows uses that position for
+/// minimised windows.
+pub const PARKED_X: i32 = -12000;
+pub const PARKED_Y: i32 = -12000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -96,26 +99,30 @@ pub fn find(choice: &BrowserChoice) -> Result<Browser, String> {
     }
 }
 
-/// A browser launch that is waiting for its window to appear.
+/// A browser launch that is waiting for its window and debugging port.
 pub struct Launch {
     child: Child,
     exe: PathBuf,
-    existing: Vec<HWND>,
+    profile: PathBuf,
+    /// Windows that existed before the launch, as raw handle values.
+    existing: Vec<usize>,
     started: Instant,
 }
 
-/// `offscreen` starts the window far outside the screen so a pre-warmed
-/// browser does not flash before it is hidden.
-pub fn launch(browser: &Browser, settings: &Settings, data_dir: &Path, offscreen: bool) -> io::Result<Launch> {
+/// Starts the browser with its window parked far outside the screen, and with
+/// a debugging port on 127.0.0.1 that the app uses to drive the page. Chrome
+/// picks a free port itself and records it in the profile folder.
+pub fn launch(browser: &Browser, settings: &Settings, data_dir: &Path) -> io::Result<Launch> {
     let profile = data_dir.join(&browser.profile_name);
     fs::create_dir_all(&profile)?;
 
+    // A file left by an earlier run points at a port that is no longer open.
+    let _ = fs::remove_file(profile.join("DevToolsActivePort"));
+
     // Remember the browser windows that already exist so the new one can be
     // told apart from them.
-    let existing = chromium_windows();
+    let existing = chromium_windows().into_iter().map(|hwnd| hwnd as usize).collect();
 
-    // The hotkey press gives this process permission to bring a window to the
-    // front; pass that permission on so the new window is not stuck behind.
     unsafe {
         AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -124,25 +131,51 @@ pub fn launch(browser: &Browser, settings: &Settings, data_dir: &Path, offscreen
     command
         .arg(format!("--app={}", crate::config::URL))
         .arg(format!("--window-size={},{}", settings.width, settings.height))
+        .arg(format!("--window-position={PARKED_X},{PARKED_Y}"))
         .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--remote-debugging-port=0")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        // Keep the page responsive while the window is hidden or covered,
-        // so showing it again is instant.
+        // The window is off screen, which Chrome would otherwise treat as
+        // covered and slow down. ChatGPT must keep streaming at full speed.
         .arg("--disable-renderer-backgrounding")
-        .arg("--disable-backgrounding-occluded-windows");
-    if offscreen {
-        // Not -32000: Windows uses that position for minimised windows.
-        command.arg("--window-position=-12000,-12000");
-    }
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-features=CalculateNativeWinOcclusion")
+        // The browser is stopped from outside now and then; do not offer to
+        // restore tabs the next time it starts.
+        .arg("--disable-session-crashed-bubble")
+        .arg("--hide-crash-restore-bubble");
     let child = command.spawn()?;
 
-    Ok(Launch { child, exe: browser.exe.clone(), existing, started: Instant::now() })
+    Ok(Launch { child, exe: browser.exe.clone(), profile, existing, started: Instant::now() })
+}
+
+/// Reads Chrome's `DevToolsActivePort` file: the port on the first line and
+/// the browser's WebSocket path on the second.
+pub fn parse_devtools_file(text: &str) -> Option<(u16, String)> {
+    let mut lines = text.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let path = lines.next()?.trim();
+    if port == 0 || !path.starts_with('/') {
+        return None;
+    }
+    Some((port, path.to_string()))
 }
 
 impl Launch {
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// The debugging port and WebSocket path, once the browser has written them.
+    pub fn devtools_endpoint(&self) -> Option<(u16, String)> {
+        let text = fs::read_to_string(self.profile.join("DevToolsActivePort")).ok()?;
+        parse_devtools_file(&text)
     }
 
     /// Returns the new app window once it exists.
@@ -151,20 +184,20 @@ impl Launch {
     /// process handed the request to a browser that was already running, or
     /// the window belongs to a different process of the same browser, a new
     /// window from the same executable is accepted instead.
-    pub fn poll(&mut self) -> Option<(HWND, &'static str)> {
+    pub fn poll_window(&mut self) -> Option<HWND> {
         let pid = self.child.id();
         let handed_off = matches!(self.child.try_wait(), Ok(Some(_)));
         let accept_exe_match = handed_off || self.started.elapsed() > EXE_MATCH_AFTER;
         let mut by_exe = None;
 
         for hwnd in chromium_windows() {
-            if self.existing.contains(&hwnd) {
+            if self.existing.contains(&(hwnd as usize)) {
                 continue;
             }
             let window_pid = window_process_id(hwnd);
             if window_pid == pid {
                 if is_visible_app_window(hwnd) {
-                    return Some((hwnd, "started process"));
+                    return Some(hwnd);
                 }
             } else if accept_exe_match
                 && by_exe.is_none()
@@ -175,28 +208,8 @@ impl Launch {
             }
         }
 
-        by_exe.map(|hwnd| (hwnd, "same browser, other process"))
+        by_exe
     }
-
-    pub fn timed_out(&self) -> bool {
-        self.started.elapsed() > LAUNCH_TIMEOUT
-    }
-}
-
-/// Finds the main window of an already-known browser process, hidden or not.
-/// Used to re-attach if the tracked window handle is lost.
-pub fn adopt(pid: u32) -> Option<HWND> {
-    chromium_windows()
-        .into_iter()
-        .filter(|&hwnd| window_process_id(hwnd) == pid)
-        .filter_map(|hwnd| window_area(hwnd).map(|area| (area, hwnd)))
-        .filter(|(area, _)| *area >= 200 * 150)
-        .max_by_key(|(area, _)| *area)
-        .map(|(_, hwnd)| hwnd)
-}
-
-pub fn window_pid(hwnd: HWND) -> u32 {
-    window_process_id(hwnd)
 }
 
 fn window_area(hwnd: HWND) -> Option<i64> {
@@ -344,8 +357,8 @@ fn remove_with_retries(path: &Path) -> bool {
 
 /// Stops every process whose command line points at this app's profile
 /// folder. This catches helpers and windows that the tracked process ID
-/// does not cover.
-fn stop_profile_processes(data_dir: &Path) {
+/// does not cover, for example a browser left over from an earlier run.
+pub fn stop_profile_processes(data_dir: &Path) {
     let folder = data_dir.display().to_string().replace('\'', "''");
     let script = format!(
         "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{folder}') }} | \
@@ -365,7 +378,7 @@ fn stop_profile_processes(data_dir: &Path) {
     std::thread::sleep(Duration::from_millis(400));
 }
 
-fn stop_process_tree(pid: u32) {
+pub fn stop_process_tree(pid: u32) {
     let mut command = Command::new("taskkill");
     // /T stops the browser's helper processes too; /F forces it.
     command
@@ -381,4 +394,30 @@ fn stop_process_tree(pid: u32) {
     let _ = command.status();
     // Give Windows a moment to release the profile files.
     std::thread::sleep(Duration::from_millis(400));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_devtools_port_file() {
+        assert_eq!(
+            parse_devtools_file("51234\n/devtools/browser/0c1f-aa\n"),
+            Some((51234, "/devtools/browser/0c1f-aa".to_string()))
+        );
+        assert_eq!(
+            parse_devtools_file("9222\r\n/devtools/browser/x\r\n"),
+            Some((9222, "/devtools/browser/x".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_devtools_file() {
+        assert_eq!(parse_devtools_file(""), None);
+        assert_eq!(parse_devtools_file("51234"), None);
+        assert_eq!(parse_devtools_file("51234\n"), None);
+        assert_eq!(parse_devtools_file("0\n/devtools/browser/x"), None);
+        assert_eq!(parse_devtools_file("abc\n/devtools/browser/x"), None);
+    }
 }
