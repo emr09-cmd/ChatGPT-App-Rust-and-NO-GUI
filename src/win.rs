@@ -90,12 +90,10 @@ pub enum Sound {
     AlreadyRunning,
     /// An area was selected and is being sent.
     Captured,
-    /// The selection was cancelled.
+    /// The selection or the running capture was cancelled.
     Cancelled,
     /// The answer is on the clipboard.
     Done,
-    /// A capture is still being processed.
-    Busy,
     /// Something failed. Details are in the log.
     Error,
     /// The browser window needs you (sign in or a human check).
@@ -113,7 +111,6 @@ pub fn play(sound: Sound) {
         Sound::Captured => &[(1000, 60)],
         Sound::Cancelled => &[(500, 70)],
         Sound::Done => &[(988, 80), (1480, 160)],
-        Sound::Busy => &[(300, 120)],
         Sound::Error => &[(420, 160), (260, 320)],
         Sound::Attention => &[(880, 110), (660, 110), (880, 110)],
     };

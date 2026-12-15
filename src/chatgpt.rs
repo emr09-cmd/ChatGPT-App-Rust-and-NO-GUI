@@ -10,7 +10,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -37,12 +37,19 @@ use crate::{
 /// a capture is holding the rest of the state.
 pub static BROWSER_PID: AtomicU32 = AtomicU32::new(0);
 
+/// Set by the app when you start a new capture while one is still running.
+/// The running capture then stops at its next step.
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
+pub const CANCELLED: &str = "Cancelled.";
+
 /// How long a finished new-chat page is trusted before it is reloaded.
 const FRESH_PAGE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 /// How long to wait for the page to show a usable, signed-in composer.
 const PAGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 const HUMAN_CHECK_WAIT: Duration = Duration::from_secs(3 * 60);
+/// How long ChatGPT may take to even start answering.
+const ANSWER_START_TIMEOUT: Duration = Duration::from_secs(90);
 
 // ---- Page scripts -----------------------------------------------------------
 
@@ -92,6 +99,40 @@ const ATTACHED_JS: &str = r##"(() => {
   const send = document.querySelector(__SEND__);
   const preview = document.querySelector('img[src^="blob:"], [data-testid*="attachment" i], [data-testid*="file-thumbnail" i]');
   return !!send || !!preview;
+})()"##;
+
+/// Makes the page believe it is visible and focused, although its window is
+/// parked off screen. Some pages hold back work while they think they are hidden.
+const KEEP_VISIBLE_JS: &str = r##"(() => {
+  try {
+    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+    document.hasFocus = () => true;
+    const stop = (e) => e.stopImmediatePropagation();
+    document.addEventListener('visibilitychange', stop, true);
+    window.addEventListener('visibilitychange', stop, true);
+  } catch (e) {}
+})();"##;
+
+const SEND_PRESENT_JS: &str = "!!document.querySelector(__SEND__)";
+
+/// Facts about the page for the log when something goes wrong. Structure
+/// only (ids, labels, counts), never the text of any chat.
+const DIAGNOSE_JS: &str = r##"(() => {
+  const buttons = [...document.querySelectorAll('button')]
+    .map((b) => ({ id: b.getAttribute('data-testid'), label: b.getAttribute('aria-label'), off: b.disabled }))
+    .filter((b) => b.id || b.label).slice(0, 40);
+  return JSON.stringify({
+    url: location.origin + location.pathname,
+    title: document.title,
+    visibility: document.visibilityState,
+    focus: document.hasFocus(),
+    composer: !!document.querySelector('#prompt-textarea'),
+    fileInputs: [...document.querySelectorAll('input[type="file"]')].map((i) => ({ accept: i.accept, capture: i.hasAttribute('capture') })),
+    messages: [...document.querySelectorAll('[data-message-author-role]')].map((n) => n.getAttribute('data-message-author-role') + ':' + n.textContent.length),
+    articles: document.querySelectorAll('article').length,
+    buttons,
+  });
 })()"##;
 
 const FOCUS_COMPOSER_JS: &str = r##"(() => {
@@ -173,7 +214,12 @@ const ANSWER_JS: &str = r##"(() => {
     return out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   };
   const busy = !!document.querySelector('[data-testid="stop-button"], button[aria-label="Stop streaming"], button[aria-label="Stop generating"]');
-  const nodes = document.querySelectorAll('[data-message-author-role="assistant"]');
+  let nodes = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+  if (!nodes.length) {
+    // Fallback if the role attribute ever disappears: answer turns are the articles without the user's message.
+    nodes = [...document.querySelectorAll('article')].filter((a) => !a.querySelector('[data-message-author-role="user"]') && a.textContent.trim().length > 0);
+    nodes = nodes.length > 1 ? nodes.slice(1) : [];
+  }
   if (!nodes.length) return { busy, count: 0, text: '', copy: false };
   const last = nodes[nodes.length - 1];
   const root = last.querySelector('.markdown') || last;
@@ -262,6 +308,8 @@ pub struct ChatGpt {
     shown: bool,
     /// When the current page was last loaded from scratch.
     loaded_at: Option<Instant>,
+    /// True while a capture is running, so that it can be cancelled.
+    cancellable: bool,
 }
 
 impl ChatGpt {
@@ -275,6 +323,7 @@ impl ChatGpt {
             cdp: None,
             shown: false,
             loaded_at: None,
+            cancellable: false,
         }
     }
 
@@ -379,6 +428,7 @@ impl ChatGpt {
             self.cdp = Some(cdp);
             self.loaded_at = Some(Instant::now());
             self.shown = false;
+            self.install_page_hooks();
 
             match self.hwnd() {
                 Some(hwnd) => park_window(hwnd),
@@ -390,6 +440,14 @@ impl ChatGpt {
 
         Err("The browser did not start. If an old ChatGPT window from another version is open, close it and try again."
             .to_string())
+    }
+
+    /// Keeps the parked page awake: it is told it is visible and focused.
+    fn install_page_hooks(&mut self) {
+        let Some(cdp) = self.cdp.as_mut() else { return };
+        let _ = cdp.page("Page.addScriptToEvaluateOnNewDocument", json!({ "source": KEEP_VISIBLE_JS }));
+        let _ = cdp.eval(KEEP_VISIBLE_JS);
+        let _ = cdp.page("Page.setWebLifecycleState", json!({ "state": "active" }));
     }
 
     /// Closes the browser. Asks politely first so the login is saved.
@@ -457,9 +515,14 @@ impl ChatGpt {
         }
     }
 
+    fn check_cancelled(&self) -> Result<(), String> {
+        if self.cancellable && CANCEL.load(Ordering::Relaxed) { Err(CANCELLED.to_string()) } else { Ok(()) }
+    }
+
     fn wait_for(&mut self, script: &str, timeout: Duration) -> Result<bool, String> {
         let deadline = Instant::now() + timeout;
         loop {
+            self.check_cancelled()?;
             if self.eval_patiently(script)?.and_then(|value| value.as_bool()) == Some(true) {
                 return Ok(true);
             }
@@ -497,6 +560,7 @@ impl ChatGpt {
         let deadline = Instant::now() + timeout;
         let mut ready_polls = 0;
         loop {
+            self.check_cancelled()?;
             match self.poll_page()? {
                 Some((_, true)) => return Ok(PageState::SignInNeeded),
                 // The login button can appear a moment after the composer, so
@@ -544,6 +608,7 @@ impl ChatGpt {
         let mut ready_polls = 0;
         loop {
             sleep(Duration::from_millis(1500));
+            self.check_cancelled()?;
             match self.poll_page()? {
                 Some((true, false)) => ready_polls += 1,
                 _ => ready_polls = 0,
@@ -576,8 +641,23 @@ impl ChatGpt {
     // -- One capture --
 
     /// Sends the screenshot with the prompt and returns ChatGPT's answer.
+    /// Setting `CANCEL` from another thread stops it at its next step.
     pub fn ask(&mut self, screenshot: &Path) -> Result<String, String> {
+        self.cancellable = true;
+        let result = self.ask_with_retry(screenshot);
+        self.cancellable = false;
+
+        if let Err(error) = &result
+            && error != CANCELLED
+        {
+            self.snapshot(error);
+        }
+        result
+    }
+
+    fn ask_with_retry(&mut self, screenshot: &Path) -> Result<String, String> {
         for attempt in 0..2 {
+            self.check_cancelled()?;
             self.start()?;
             if self.shown {
                 self.park();
@@ -603,28 +683,40 @@ impl ChatGpt {
     }
 
     fn ask_once(&mut self, screenshot: &Path) -> Result<String, String> {
-        let deadline = Instant::now() + Duration::from_secs(self.settings.timeout_secs);
+        let began = Instant::now();
+        let deadline = began + Duration::from_secs(self.settings.timeout_secs);
+        let step = |what: &str| log::write(&format!("{what} ({:.1}s)", began.elapsed().as_secs_f32()));
 
+        step("opening a new chat");
         self.open_fresh_chat()?;
-        log::write("page ready; attaching the screenshot");
+        step("chat ready; attaching the screenshot");
         self.attach_image(screenshot)?;
 
+        step("typing the prompt");
         let prompt = self.settings.prompt.clone();
         if !self.eval_bool(FOCUS_COMPOSER_JS)? {
             return Err("ChatGPT's message box was not found.".to_string());
         }
         self.cdp_mut()?.page("Input.insertText", json!({ "text": prompt }))?;
 
-        // The send button stays disabled until the upload has finished.
-        let send_enabled = with_send_button(SEND_ENABLED_JS);
-        if !self.wait_for(&send_enabled, Duration::from_secs(90))? {
-            return Err("The screenshot upload did not finish.".to_string());
+        // The send button stays disabled until the upload has finished. If
+        // there is no send button at all, Enter is pressed instead.
+        let present = with_send_button(SEND_PRESENT_JS);
+        if self.wait_for(&present, Duration::from_secs(10))? {
+            step("waiting for the upload to finish");
+            let enabled = with_send_button(SEND_ENABLED_JS);
+            if !self.wait_for(&enabled, Duration::from_secs(60))? {
+                return Err("The screenshot upload did not finish (the send button stayed disabled).".to_string());
+            }
+        } else {
+            log::write("no send button appeared; the message will be sent with Enter");
         }
+        step("sending");
         self.send_message()?;
-        log::write("sent; waiting for the answer");
 
+        step("waiting for the answer");
         let answer = self.wait_for_answer(deadline)?;
-        log::write(&format!("answer received ({} characters)", answer.chars().count()));
+        step(&format!("answer received, {} characters", answer.chars().count()));
         Ok(answer)
     }
 
@@ -685,10 +777,13 @@ impl ChatGpt {
     }
 
     fn wait_for_answer(&mut self, deadline: Instant) -> Result<String, String> {
+        let sent_at = Instant::now();
         let mut last_text = String::new();
         let mut changed_at = Instant::now();
+        let mut last_report = Instant::now();
 
         loop {
+            self.check_cancelled()?;
             if Instant::now() >= deadline {
                 return Err("ChatGPT did not finish answering in time.".to_string());
             }
@@ -699,11 +794,23 @@ impl ChatGpt {
             };
             let busy = state.get("busy").and_then(Value::as_bool).unwrap_or(false);
             let copy_ready = state.get("copy").and_then(Value::as_bool).unwrap_or(false);
+            let count = state.get("count").and_then(Value::as_u64).unwrap_or(0);
             let text = state.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
 
             if text != last_text {
                 last_text = text.clone();
                 changed_at = Instant::now();
+            }
+
+            if count == 0 && sent_at.elapsed() > ANSWER_START_TIMEOUT {
+                return Err("ChatGPT never started answering.".to_string());
+            }
+            if last_report.elapsed() > Duration::from_secs(10) {
+                last_report = Instant::now();
+                log::write(&format!(
+                    "still waiting: answers on page {count}, writing {busy}, {} characters, copy button {copy_ready}",
+                    text.chars().count()
+                ));
             }
 
             // Done when ChatGPT has stopped writing and the text has settled.
@@ -715,6 +822,32 @@ impl ChatGpt {
                 return Ok(text);
             }
             sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// After a failure: records what the page looked like, so the cause can be
+    /// found. The log gets the page's structure (no chat text); a picture of
+    /// the hidden window goes to `failure.png` next to the log, and is
+    /// replaced by the next failure.
+    fn snapshot(&mut self, why: &str) {
+        log::write(&format!("FAILED: {why}"));
+        let Some(cdp) = self.cdp.as_mut() else { return };
+        if cdp.broken {
+            return;
+        }
+        match cdp.eval(DIAGNOSE_JS) {
+            Ok(facts) => log::write(&format!("page at failure: {}", facts.as_str().unwrap_or("(no data)"))),
+            Err(error) => log::write(&format!("could not inspect the page: {error}")),
+        }
+        if let Ok(shot) = cdp.page("Page.captureScreenshot", json!({ "format": "png" }))
+            && let Some(data) = shot.get("data").and_then(Value::as_str)
+            && let Some(bytes) = base64_decode(data)
+        {
+            let _ = fs::create_dir_all(&self.data_dir);
+            let path = self.data_dir.join("failure.png");
+            if fs::write(&path, bytes).is_ok() {
+                log::write(&format!("saved a picture of the page to {}", path.display()));
+            }
         }
     }
 
@@ -747,9 +880,42 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Decodes standard base64 (padding optional). `None` for bad input.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_round_trips() {
+        for sample in [&b""[..], b"f", b"fo", b"foo", b"foobar", &[0xFF, 0xFE, 0xFD, 0x00, 0x10]] {
+            assert_eq!(base64_decode(&base64(sample)).as_deref(), Some(sample));
+        }
+        assert_eq!(base64_decode("not base64!"), None);
+    }
 
     #[test]
     fn base64_matches_the_standard_examples() {
@@ -945,6 +1111,7 @@ mod tests {
             let mut client = ChatGpt::new(settings, work.clone());
             client.base_url = format!("http://127.0.0.1:{page_port}");
             client.cdp = Some(cdp);
+        client.install_page_hooks();
 
             let screenshot = work.join("shot.png");
             crate::capture::write_png(&screenshot, &crate::capture::Shot { width: 4, height: 4, rgb: vec![200; 48] }).unwrap();
@@ -969,6 +1136,16 @@ mod tests {
             let answer = client.ask(&screenshot).unwrap();
             assert_eq!(answer, MOCK_EXPECTED_ANSWER);
             assert!(client.eval_bool("window.__stillTheSamePage === true").unwrap(), "the page was reloaded");
+
+            // Pressing the shortcut again cancels a running capture.
+            CANCEL.store(true, Ordering::Relaxed);
+            assert_eq!(client.ask(&screenshot), Err(CANCELLED.to_string()));
+            CANCEL.store(false, Ordering::Relaxed);
+
+            // After a failure the page is recorded: structure in the log, a picture on disk.
+            client.snapshot("test failure");
+            let picture = fs::read(work.join("failure.png")).expect("failure.png was not written");
+            assert_eq!(&picture[1..4], b"PNG");
 
             // A page that offers to log in is recognised.
             client.navigate(&format!("http://127.0.0.1:{page_port}/loggedout")).unwrap();

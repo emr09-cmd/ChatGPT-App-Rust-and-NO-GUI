@@ -18,13 +18,12 @@ The app has nothing to look at, so it talks in beeps:
 | three rising tones | the app started and is listening |
 | two short tones | it is already running (you started a second copy) |
 | one short blip | area selected, sending it to ChatGPT |
-| one low tone | selection cancelled |
+| one low tone | cancelled (selection cancelled, or you pressed Ctrl×5 again while a capture was running) |
 | high pair | **answer copied to the clipboard** |
-| one low buzz | a capture is still being processed |
 | low falling pair | something failed (see the log) |
 | three tones, then a window appears | you need to sign in to ChatGPT, or pass a check |
 
-Turn the sounds off with `sounds = false` in the settings file.
+Pressing Ctrl×5 again while a capture is still waiting for ChatGPT **cancels** it; press it once more to start over. Turn the sounds off with `sounds = false` in the settings file.
 
 ## First start
 
@@ -122,5 +121,5 @@ Every push is built by GitHub Actions. Pushes to `main` publish the `latest` rel
 - Windows 10/11, and Google Chrome, Brave or Microsoft Edge (Edge is preinstalled).
 - Close the old tray-icon version before starting this one. Both use the same browser profile, and a profile can only be open once.
 - A program running as administrator does not send its key presses to a normal program, so Ctrl×5 does not work while such a window has focus unless this app is also started as administrator.
-- ChatGPT's page changes from time to time. If captures start failing after a ChatGPT update, `%LOCALAPPDATA%\ChatGPTHotkey\log.txt` shows which step failed. It records steps only, never your screenshots or ChatGPT's answers.
+- ChatGPT's page changes from time to time. When a capture fails, `%LOCALAPPDATA%\ChatGPTHotkey\log.txt` shows which step failed, with the page's structure (button names and counts, never chat text), and `failure.png` next to it is a picture of the hidden ChatGPT window at that moment. The log never contains your screenshots or ChatGPT's answers; `failure.png` is only ever written on this computer and is replaced by the next failure.
 - If something misbehaves, run `chatgpt-hotkey.exe --quit` and start it again, or `--clear-cache`.

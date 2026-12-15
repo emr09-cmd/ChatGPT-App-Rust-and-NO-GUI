@@ -114,13 +114,33 @@ fn lock_client() -> std::sync::MutexGuard<'static, Option<ChatGpt>> {
     CLIENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Starts a capture on a thread of its own, unless one is already running.
+/// Like `lock_client`, but gives up (returning `None`) when the capture is
+/// cancelled while it waits for the browser.
+fn lock_client_unless_cancelled() -> Option<std::sync::MutexGuard<'static, Option<ChatGpt>>> {
+    loop {
+        match CLIENT.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if chatgpt::CANCEL.load(Ordering::Relaxed) {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Starts a capture on a thread of its own. Pressing the shortcut while a
+/// capture is still running cancels that capture instead.
 fn start_capture() {
     if BUSY.swap(true, Ordering::AcqRel) {
-        log::write("trigger ignored: a capture is still running");
-        win::play(Sound::Busy);
+        log::write("cancelling the capture that is still running");
+        chatgpt::CANCEL.store(true, Ordering::Relaxed);
+        win::play(Sound::Cancelled);
         return;
     }
+    chatgpt::CANCEL.store(false, Ordering::Relaxed);
     let spawned = thread::Builder::new().name("capture".to_string()).spawn(|| {
         capture_job();
         BUSY.store(false, Ordering::Release);
@@ -163,7 +183,11 @@ fn capture_job() {
     }
     drop(shot);
 
-    let mut guard = lock_client();
+    let Some(mut guard) = lock_client_unless_cancelled() else {
+        let _ = fs::remove_file(&screenshot);
+        log::write("cancelled while waiting for the browser");
+        return;
+    };
     let Some(client) = guard.as_mut() else {
         let _ = fs::remove_file(&screenshot);
         return fail("the app is not ready");
@@ -174,6 +198,7 @@ fn capture_job() {
     let _ = fs::remove_file(&screenshot);
 
     match outcome {
+        Err(error) if error == chatgpt::CANCELLED => log::write("capture cancelled"),
         Ok(answer) => match win::set_clipboard_text(&answer) {
             Ok(()) => {
                 log::write("answer copied to the clipboard");
